@@ -920,6 +920,34 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
                 "trtllm_mha backend only supports topk = 1 for speculative decoding."
             )
 
+    # ROCm: EAGLE verify has no sampling kernels in sgl_kernel and used to commit argmax
+    # regardless of temperature / top-p. With rejection sampling on, ROCm drafts are sampled
+    # from a sparse cut proposal and verified with sparse Triton kernels
+    # (speculative/hip_verify_sampling.py); requests it cannot serve that way keep greedy
+    # drafts and are verified by target sampling. Only plain EAGLE topk=1 chains qualify.
+    # SGLANG_ROCM_SAMPLED_DRAFT=0 keeps greedy drafts for every request (sampling stays exact).
+    if (
+        get_platform().is_hip
+        and os.environ.get("SGLANG_ROCM_SAMPLED_DRAFT", "1") == "1"
+        and not cfg.speculative_use_rejection_sampling
+        and cfg.speculative_algorithm == "EAGLE"
+        and cfg.speculative_token_map is None
+        and cfg.speculative_eagle_topk == 1
+        and cfg.speculative_accept_threshold_single == 1.0
+        and cfg.speculative_accept_threshold_acc == 1.0
+        and not cfg.enable_deterministic_inference
+        and float(os.environ.get("SGLANG_SIMULATE_ACC_LEN", "-1")) <= 0
+    ):
+        declare_resolution(
+            server_args,
+            "_handle_eagle_family.rocm_sampled_draft",
+            speculative_use_rejection_sampling=True,
+        )
+        logger.info(
+            "ROCm EAGLE: enabling speculative_use_rejection_sampling (sampled drafts + "
+            "sparse verification)."
+        )
+
     if cfg.speculative_use_rejection_sampling:
         # Resolved alias by now: NEXTN -> EAGLE, Gemma4 draft -> FROZEN_KV_MTP.
         # Only the EAGLE/EAGLE3 draft workers emit a target-vocab proposal that

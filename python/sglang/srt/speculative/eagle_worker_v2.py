@@ -98,6 +98,7 @@ from sglang.srt.speculative.eagle_worker_common import (
     prepare_for_draft_extend,
     run_eagle_verify,
 )
+from sglang.srt.speculative.hip_verify_sampling import hip_draft_proposal
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_pp_context,
@@ -628,6 +629,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 parent_list, top_scores_index, draft_tokens, draft_probs = (
                     self.cuda_graph_runner.execute(forward_batch)
                 )
+                if draft_probs is not None:
+                    # Graph outputs live in the memory pool shared with the target
+                    # verify graph, which runs before eagle_sample reads them.
+                    draft_probs = draft_probs.clone()
             else:
                 if (
                     not forward_batch.forward_mode.is_idle()
@@ -764,10 +769,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     logits_output.next_token_logits, f"draft_forward step {i}"
                 )
                 if get_spec().speculative_use_rejection_sampling:
-                    probs, topk_p, topk_index = sample_draft_proposal(
-                        logits_output.next_token_logits,
-                        forward_batch.sampling_info.temperatures,
-                    )
+                    if _is_hip:
+                        probs, topk_p, topk_index = hip_draft_proposal(
+                            logits_output.next_token_logits,
+                            forward_batch.sampling_info,
+                        )
+                    else:
+                        probs, topk_p, topk_index = sample_draft_proposal(
+                            logits_output.next_token_logits,
+                            forward_batch.sampling_info.temperatures,
+                        )
                     draft_probs_list.append(probs)
                     forward_batch.positions.add_(1)
                 elif self.topk == 1 and not _is_hip:
@@ -970,15 +981,20 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
         # Assemble the next-iter draft spec_info from the extend output.
         use_rejection_sampling = get_spec().speculative_use_rejection_sampling
-        probs = renorm_draft_probs(
-            logits_output.next_token_logits,
-            batch.sampling_info,
-            use_rejection_sampling,
-        )
-        if use_rejection_sampling:
-            topk_p, topk_index = fast_sample(probs, num_samples=1)
+        if use_rejection_sampling and _is_hip:
+            probs, topk_p, topk_index = hip_draft_proposal(
+                logits_output.next_token_logits, batch.sampling_info
+            )
         else:
-            topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
+            probs = renorm_draft_probs(
+                logits_output.next_token_logits,
+                batch.sampling_info,
+                use_rejection_sampling,
+            )
+            if use_rejection_sampling:
+                topk_p, topk_index = fast_sample(probs, num_samples=1)
+            else:
+                topk_p, topk_index = fast_topk(probs, self.topk, dim=-1)
         return EagleDraftInput(
             topk_p=topk_p,
             topk_index=topk_index,
@@ -1113,7 +1129,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                 ]
         # Selected-row top-k remains worker-owned for both graph and eager
         # paths; the graph runner only moves the row selection before lm_head.
-        if get_spec().speculative_use_rejection_sampling:
+        if get_spec().speculative_use_rejection_sampling and _is_hip:
+            ret_draft_probs, ret_topk_p, ret_topk_index = hip_draft_proposal(
+                draft_logits_output.next_token_logits, batch.sampling_info
+            )
+        elif get_spec().speculative_use_rejection_sampling:
             ret_draft_probs, ret_topk_p, ret_topk_index = sample_draft_proposal(
                 draft_logits_output.next_token_logits,
                 batch.sampling_info.temperatures,
