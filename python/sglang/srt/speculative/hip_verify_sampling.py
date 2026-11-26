@@ -199,6 +199,20 @@ def _sparse_target_req(sp) -> bool:
     return 2 <= sp.top_k <= DRAFT_Q_K or (sp.top_k >= TOP_K_ALL and sp.top_p < 1.0)
 
 
+def hip_pd_first_draft_proposal(topk_index: torch.Tensor) -> torch.Tensor:
+    """Sparse form of eagle_disaggregation.pd_first_draft_proposal for a PD decode's first verify.
+
+    PD prefill hands over the drafted token x but not its q, so propose x with probability one:
+    q = [1, 0, ...] over ids [x, x, ...]. Verification stays exact (accept with p(x), else
+    resample from the residual). ``topk_index`` is (b, 1); returns (b, DRAFT_Q_WIDTH).
+    """
+    b = topk_index.shape[0]
+    q = torch.zeros((b, DRAFT_Q_K), dtype=torch.float32, device=topk_index.device)
+    q[:, 0] = 1.0
+    ids = topk_index[:, :1].to(torch.float32).expand(b, DRAFT_Q_K)
+    return torch.cat([q, ids], dim=1)
+
+
 def hip_draft_proposal(logits: torch.Tensor, sampling_info):
     """Draft proposal for one draft step: (packed q (bs, DRAFT_Q_WIDTH), q(x) (bs, 1), x (bs, 1)).
 

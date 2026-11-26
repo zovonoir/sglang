@@ -12,6 +12,7 @@ from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.eagle_info import EagleDraftInput
+from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
@@ -123,11 +124,21 @@ def build_eagle_disagg_draft_input(
 
     draft_probs = None
     if spec.speculative_use_rejection_sampling:
-        # Single-layer verifies one (b, vocab) proposal; multi-layer verifies
-        # the received (b, num_steps, vocab) chain directly.
-        draft_probs = pd_first_draft_proposal(topk_index, batch.model_config.vocab_size)
-        if not spec.enable_multi_layer_eagle:
-            draft_probs = draft_probs[:, 0]
+        if is_hip() and not spec.enable_multi_layer_eagle:
+            # ROCm verifies sparse proposals (hip_verify_sampling), not (b, vocab) ones.
+            from sglang.srt.speculative.hip_verify_sampling import (
+                hip_pd_first_draft_proposal,
+            )
+
+            draft_probs = hip_pd_first_draft_proposal(topk_index)
+        else:
+            # Single-layer verifies one (b, vocab) proposal; multi-layer verifies
+            # the received (b, num_steps, vocab) chain directly.
+            draft_probs = pd_first_draft_proposal(
+                topk_index, batch.model_config.vocab_size
+            )
+            if not spec.enable_multi_layer_eagle:
+                draft_probs = draft_probs[:, 0]
 
     spec_info = EagleDraftInput(
         topk_p=topk_p,
