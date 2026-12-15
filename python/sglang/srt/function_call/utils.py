@@ -1,4 +1,5 @@
 import ast
+import math
 import threading
 import warnings
 from json import JSONDecodeError, JSONDecoder
@@ -10,6 +11,13 @@ import partial_json_parser
 from partial_json_parser.core.options import Allow
 
 from sglang.srt.entrypoints.openai.protocol import Tool, ToolChoice
+
+
+def _parse_finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
 
 _STANDARD_JSON_SCHEMA_TYPES = {
     "null",

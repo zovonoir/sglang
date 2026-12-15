@@ -51,6 +51,7 @@ from sglang.srt.function_call.muse_glimmer_detector import MuseGlimmerDetector
 from sglang.srt.function_call.poolside_v1_detector import PoolsideV1Detector
 from sglang.srt.function_call.pythonic_detector import PythonicDetector
 from sglang.srt.function_call.qwen3_coder_detector import Qwen3CoderDetector
+from sglang.srt.function_call.qwen4_detector import Qwen4Detector
 from sglang.srt.function_call.qwen25_detector import Qwen25Detector
 from sglang.srt.function_call.spark25_detector import Spark25Detector
 from sglang.srt.function_call.step3_detector import Step3Detector
@@ -100,6 +101,7 @@ class FunctionCallParser:
         "qwen": Qwen25Detector,
         "qwen25": Qwen25Detector,
         "qwen3_coder": Qwen3CoderDetector,
+        "qwen4": Qwen4Detector,
         "spark25": Spark25Detector,
         "step3": Step3Detector,
         "step3p5": Qwen3CoderDetector,
@@ -222,6 +224,52 @@ class FunctionCallParser:
             return "", []
         sp_result = self.detector.finish(self.tools)
         return sp_result.normal_text, sp_result.calls
+
+    def parse_stream_segments(
+        self,
+        chunk_text: str,
+        *,
+        finished: bool = False,
+        finish_reason: Optional[dict] = None,
+        stop_token_ids: Optional[List[int]] = None,
+    ) -> list[Tuple[str, list[ToolCallItem]]]:
+        """Parse a streamed chunk into (normal_text, calls) segments."""
+        if not self.tools:
+            return [(chunk_text, [])] if chunk_text else []
+        results = self.detector.parse_streaming_segments(chunk_text, self.tools)
+        if finished:
+            results.extend(self.detector.finish_streaming_segments(self.tools))
+            if finish_reason is not None:
+                self.raise_for_unparsed_call(
+                    finish_reason, stop_token_ids=stop_token_ids
+                )
+        return [(result.normal_text, result.calls) for result in results]
+
+    def raise_for_unparsed_call(
+        self,
+        finish_reason: Optional[dict],
+        stop_token_ids: Optional[List[int]] = None,
+    ) -> None:
+        """Raise the ToolCallParseError the detector recorded for a call it
+        dropped, when the model ended the turn itself.
+
+        A response cut by the token limit, an abort, a stop string, or a
+        caller stop token id may end inside a call; its finish reason already
+        says so.
+        """
+        error = getattr(self.detector, "parse_error", None)
+        if (
+            error is None
+            or not isinstance(finish_reason, dict)
+            or finish_reason.get("type") != "stop"
+        ):
+            return
+        matched = finish_reason.get("matched")
+        if isinstance(matched, str):
+            return
+        if stop_token_ids and isinstance(matched, int) and matched in stop_token_ids:
+            return
+        raise error
 
     def get_legacy_structural_tag(
         self, at_least_one: bool = False

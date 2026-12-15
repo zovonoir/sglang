@@ -358,6 +358,18 @@ class BaseFormatDetector(ABC):
         """
         return StreamingParseResult()
 
+    def parse_streaming_segments(
+        self, new_text: str, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        """Streaming incremental parsing returning ordered segments."""
+        return [self.parse_streaming_increment(new_text, tools)]
+
+    def finish_streaming_segments(
+        self, tools: List[Tool]
+    ) -> List[StreamingParseResult]:
+        """Flush detector state at stream end, returning ordered segments."""
+        return [self.finish(tools)]
+
     def supports_structural_tag(self) -> bool:
         """Return True if this detector supports structural tag format."""
         return True

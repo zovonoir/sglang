@@ -84,9 +84,13 @@ from sglang.srt.entrypoints.openai.responses_adapters import (
     encode_reasoning_state,
     label_developer_content,
 )
-from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
+from sglang.srt.entrypoints.openai.serving_chat import (
+    OpenAIServingChat,
+    _InlineThinkSplitter,
+)
 from sglang.srt.entrypoints.openai.tool_server import MCPToolServer, ToolServer
 from sglang.srt.entrypoints.openai.utils import to_openai_style_logprobs
+from sglang.srt.function_call.core_types import ToolCallParseError
 from sglang.srt.function_call.function_call_parser import FunctionCallParser
 from sglang.srt.function_call.json_array_parser import JsonArrayParser
 from sglang.srt.managers.io_struct import GenerateReqInput
@@ -666,6 +670,10 @@ class OpenAIServingResponses(OpenAIServingChat):
     ):
         messages = self._construct_input_messages(request, prev_response)
 
+        chat_template_kwargs = request.chat_template_kwargs
+        if self.uses_qwen4_thinking_kwargs and request._enable_thinking_from_effort:
+            chat_template_kwargs = dict(chat_template_kwargs or {})
+            chat_template_kwargs.pop("enable_thinking", None)
         chat_tools = self._response_tools_to_chat_tools(request)
         chat_request = ChatCompletionRequest(
             model=request.model,
@@ -683,8 +691,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                 else True
             ),
             stop=request.stop,
-            reasoning_effort=(request.reasoning.effort if request.reasoning else None),
-            chat_template_kwargs=request.chat_template_kwargs,
+            reasoning_effort=(
+                request.reasoning.effort
+                if request.reasoning
+                and (
+                    not self.uses_qwen4_thinking_kwargs
+                    or "effort" in request.reasoning.model_fields_set
+                )
+                else None
+            ),
+            chat_template_kwargs=chat_template_kwargs,
         )
 
         media_error = self._validate_media_content(chat_request)
@@ -702,6 +718,9 @@ class OpenAIServingResponses(OpenAIServingChat):
             if chat_request.chat_template_kwargs is not None
             else None
         )
+        if self.uses_qwen4_thinking_kwargs:
+            request._enable_thinking_from_effort = False
+            request._inline_reasoning_open = bool(chat_request._inline_reasoning_open)
 
         _, engine_prompt = self._engine_prompt(processed_messages, is_multimodal)
         request_prompts = [engine_prompt]
@@ -793,13 +812,20 @@ class OpenAIServingResponses(OpenAIServingChat):
                 if request.is_include_output_logprobs() and isinstance(meta_info, dict)
                 else None
             )
-            output = self._make_response_output_items(
-                request,
-                final_res["text"],
-                tokenizer,
-                output_logprobs=output_logprobs,
-                require_reasoning=require_reasoning,
-            )
+            try:
+                output = self._make_response_output_items(
+                    request,
+                    final_res["text"],
+                    tokenizer,
+                    output_logprobs=output_logprobs,
+                    require_reasoning=require_reasoning,
+                    finish_reason=meta_info.get("finish_reason") if meta_info else None,
+                )
+            except ToolCallParseError as e:
+                logger.warning("Request %s: %s", request.request_id, e)
+                return self.create_error_response(
+                    str(e), err_type=e.error_type, status_code=500
+                )
 
             if meta_info is not None:
                 num_prompt_tokens = meta_info.get("prompt_tokens", 0)
@@ -1022,8 +1048,10 @@ class OpenAIServingResponses(OpenAIServingChat):
         output_logprobs: Optional[list] = None,
         *,
         require_reasoning: bool,
+        finish_reason: Optional[dict[str, Any]] = None,
     ):
         chat_tools = self._response_tools_to_chat_tools(request)
+        inline_reasoning_prefix = ""
         if self.reasoning_parser:
             reasoning_parser = ReasoningParser(
                 model_type=self.reasoning_parser,
@@ -1045,6 +1073,20 @@ class OpenAIServingResponses(OpenAIServingChat):
         else:
             reasoning_content = None
             content = final_output
+            if (
+                content
+                and chat_tools
+                and self.tool_call_parser
+                and request.tool_choice != "none"
+                and request._inline_reasoning_open
+            ):
+                head, sep, tail = content.partition(self._inline_think_tokens()[1])
+                if sep:
+                    inline_reasoning_prefix = head + sep
+                    content = tail
+                else:
+                    inline_reasoning_prefix = content
+                    content = ""
 
         output_items = []
         if reasoning_content:
@@ -1082,6 +1124,7 @@ class OpenAIServingResponses(OpenAIServingChat):
             if should_try_native and parser.has_tool_call(content):
                 try:
                     content, call_info_list = parser.parse_non_stream(content)
+                    parser.raise_for_unparsed_call(finish_reason)
                     for call_info in call_info_list:
                         tool_call_items.append(
                             self._make_tool_call_item(
@@ -1091,6 +1134,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                             )
                         )
                     parsed_via_native = bool(call_info_list)
+                except ToolCallParseError:
+                    raise
                 except Exception as e:
                     logger.error("Tool call parsing error: %s", e)
 
@@ -1120,6 +1165,8 @@ class OpenAIServingResponses(OpenAIServingChat):
                     content = ""
             except Exception as e:
                 logger.error("Required tool JSON parse error: %s", e)
+        if inline_reasoning_prefix:
+            content = inline_reasoning_prefix + (content or "")
 
         if content:
             output_text = ResponseOutputText(
@@ -2033,6 +2080,15 @@ class OpenAIServingResponses(OpenAIServingChat):
                 tokenizer=self.tokenizer_manager.tokenizer,
                 tool_call_parser_active=isinstance(tool_parser, FunctionCallParser),
             )
+        inline_think_splitter = (
+            _InlineThinkSplitter(self._inline_think_tokens()[1], True)
+            if (
+                reasoning_parser_obj is None
+                and tool_parser is not None
+                and request._inline_reasoning_open
+            )
+            else None
+        )
 
         current_output_index = -1
         reasoning_state = {
@@ -2412,10 +2468,20 @@ class OpenAIServingResponses(OpenAIServingChat):
                             )
                         )
 
-                if not delta and not flush:
+                inline_prefix = ""
+                if inline_think_splitter is not None:
+                    inline_prefix, delta = inline_think_splitter.feed(
+                        delta, finishing=finish_reason is not None
+                    )
+                    if not inline_think_splitter.in_reasoning:
+                        inline_think_splitter = None
+
+                if not inline_prefix and not delta and not flush:
                     continue
 
-                if isinstance(tool_parser, JsonArrayParser):
+                if inline_think_splitter is not None:
+                    normal_text, tool_calls = inline_prefix, []
+                elif isinstance(tool_parser, JsonArrayParser):
                     sp = tool_parser.parse_streaming_increment(delta, chat_tools)
                     normal_text, tool_calls = sp.normal_text or "", sp.calls
                 elif tool_parser is not None:
@@ -2424,9 +2490,12 @@ class OpenAIServingResponses(OpenAIServingChat):
                         end_text, end_calls = tool_parser.parse_stream_end()
                         normal_text = (normal_text or "") + end_text
                         tool_calls = list(tool_calls) + end_calls
+                        if finish_reason is not None:
+                            tool_parser.raise_for_unparsed_call(finish_reason)
                 else:
                     normal_text, tool_calls = delta, []
-
+                if inline_prefix and inline_think_splitter is None:
+                    normal_text = inline_prefix + (normal_text or "")
                 def _emit_tool_calls(calls):
                     nonlocal current_output_index
                     if calls:
@@ -2622,7 +2691,14 @@ class OpenAIServingResponses(OpenAIServingChat):
                     usage=None,
                 ).model_dump()
             )
-            failed["error"] = {"code": "server_error", "message": str(e)}
+            failed["error"] = {
+                "code": (
+                    e.error_type
+                    if isinstance(e, ToolCallParseError)
+                    else "server_error"
+                ),
+                "message": str(e),
+            }
             yield _send_event(
                 openai_responses_types.ResponseFailedEvent(
                     type="response.failed",

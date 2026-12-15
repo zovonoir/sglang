@@ -56,8 +56,10 @@ from openai.types.shared.response_format_json_object import ResponseFormatJSONOb
 from pydantic import (
     AfterValidator,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
+    PrivateAttr,
     StrictBool,
     field_serializer,
     field_validator,
@@ -838,15 +840,24 @@ ReasoningEffortTier = Literal[
 # The typed /v1/responses stream events validate against OpenAI's narrower
 # ``Reasoning.effort``; echoing a tier outside this set kills the stream.
 ECHOABLE_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high"})
+
+def _alias_off_effort(effort: Any) -> Any:
+    """Map "off", Qwen4's documented name for the "none" tier, onto it."""
+    return "none" if effort == "off" else effort
+
+
 # Chat Completions and /v1/tokenize additionally accept a fine-grained float in
 # [0.0, 0.99] as an sglang extension (not part of the OpenAI schema, so the
 # /v1/responses surface deliberately keeps the string tiers only). Single-sourced
 # so these surfaces cannot drift apart.
-ReasoningEffortType = Optional[
-    Union[
-        ReasoningEffortTier,
-        Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)],
-    ]
+ReasoningEffortType = Annotated[
+    Optional[
+        Union[
+            ReasoningEffortTier,
+            Annotated[float, Field(ge=0.0, le=0.99, allow_inf_nan=False)],
+        ]
+    ],
+    BeforeValidator(_alias_off_effort),
 ]
 
 
@@ -863,6 +874,8 @@ def _has_message_level_tools(messages: Any) -> bool:
 
 
 class ChatCompletionRequest(PDRoutingFields):
+    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    _inline_reasoning_open: Optional[bool] = PrivateAttr(default=None)
     # Ordered by official OpenAI API documentation
     # https://platform.openai.com/docs/api-reference/chat/create
     messages: List[ChatCompletionMessageParam]
@@ -1028,9 +1041,12 @@ class ChatCompletionRequest(PDRoutingFields):
             raise ValueError("reasoning_effort must not be a boolean")
         return value
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def normalize_reasoning_inputs(cls, values: Dict):
+    def normalize_reasoning_inputs(cls, values, handler):
+        if not isinstance(values, dict):
+            return handler(values)
+        values = values.copy()
         r = values.get("reasoning")
         thinking = None
 
@@ -1038,6 +1054,7 @@ class ChatCompletionRequest(PDRoutingFields):
             effort = r.get("effort")
             if effort is None:
                 effort = r.get("reasoning_effort")
+            effort = _alias_off_effort(effort)
             if isinstance(effort, str) and effort in {
                 "none",
                 "minimal",
@@ -1070,14 +1087,31 @@ class ChatCompletionRequest(PDRoutingFields):
             if enabled:
                 thinking = True
 
-        effort = values.get("reasoning_effort")
+        thinking_type = None
+        thinking_config = values.get("thinking")
+        if isinstance(thinking_config, dict):
+            t_effort = _alias_off_effort(thinking_config.get("effort"))
+            if t_effort is not None and values.get("reasoning_effort") is None:
+                values["reasoning_effort"] = t_effort
+            thinking_type = thinking_config.get("type")
+            if thinking_type == "disabled":
+                thinking = False
+            elif thinking_type == "enabled" and thinking is None:
+                thinking = True
+
+        effort = _alias_off_effort(values.get("reasoning_effort"))
         if effort is not None:
             thinking = effort != "none"
 
+        enable_thinking_from_effort = False
         if thinking is not None:
-            ctk = values.get("chat_template_kwargs")
-            if not isinstance(ctk, dict):
-                ctk = {}
+            supplied_kwargs = values.get("chat_template_kwargs")
+            ctk = dict(supplied_kwargs) if isinstance(supplied_kwargs, dict) else {}
+            enable_thinking_from_effort = (
+                "enable_thinking" not in ctk
+                and effort is not None
+                and thinking_type is None
+            )
             # different models check different keys:
             # - "thinking" for deepseek-v3, kimi_k2
             # - "enable_thinking" for qwen3, glm45, nemotron_3, interns1
@@ -1085,7 +1119,9 @@ class ChatCompletionRequest(PDRoutingFields):
             ctk.setdefault("enable_thinking", thinking)
             values["chat_template_kwargs"] = ctk
 
-        return values
+        request = handler(values)
+        request._enable_thinking_from_effort = enable_thinking_from_effort
+        return request
 
     @model_validator(mode="before")
     @classmethod
@@ -1827,6 +1863,8 @@ ResponseInputOutputItem: TypeAlias = Union[
 class ResponsesRequest(PDRoutingFields):
     """Request body for v1/responses endpoint."""
 
+    _enable_thinking_from_effort: bool = PrivateAttr(default=False)
+    _inline_reasoning_open: bool = PrivateAttr(default=False)
     # Core OpenAI API fields (ordered by official documentation)
     background: Optional[bool] = False
     include: Optional[
@@ -1905,33 +1943,39 @@ class ResponsesRequest(PDRoutingFields):
     def _handle_deprecated_dp_rank(cls, values):
         return _migrate_deprecated_dp_rank(values)
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def normalize_reasoning_to_thinking(cls, values):
+    def normalize_reasoning_to_thinking(cls, values, handler):
         """Turn reasoning.effort == "none" into a thinking toggle, as
         ChatCompletionRequest does. Both keys are set: families differ
         ("thinking" for deepseek/kimi, "enable_thinking" for qwen3/glm)."""
         if not isinstance(values, dict):
-            return values
-        # mode="before", so reasoning is still raw: a dict from JSON, or a
-        # built param object when constructed in Python.
+            return handler(values)
         r = values.get("reasoning")
         effort = None
         if isinstance(r, dict):
-            effort = r.get("effort") or r.get("reasoning_effort")
+            effort = _alias_off_effort(r.get("effort") or r.get("reasoning_effort"))
+            if effort == "none" and r.get("effort") == "off":
+                values = values.copy()
+                values["reasoning"] = {**r, "effort": "none"}
         elif isinstance(r, ResponseReasoningParam):
-            effort = r.effort
+            effort = _alias_off_effort(r.effort)
 
+        enable_thinking_from_effort = False
         if effort == "none":
+            values = values.copy()
             existing = values.get("chat_template_kwargs")
             existing = existing if isinstance(existing, dict) else {}
+            enable_thinking_from_effort = "enable_thinking" not in existing
             # existing last: an explicit caller value wins.
             values["chat_template_kwargs"] = {
                 "thinking": False,
                 "enable_thinking": False,
                 **existing,
             }
-        return values
+        request = handler(values)
+        request._enable_thinking_from_effort = enable_thinking_from_effort
+        return request
 
     @model_validator(mode="before")
     @classmethod
